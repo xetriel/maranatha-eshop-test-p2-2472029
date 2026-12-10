@@ -15,6 +15,7 @@ afterAll(async () => {
   await teardownTestDb();
 });
 
+// Literal Env berarti test tidak bergantung pada file .env lokal
 const env: Env = {
   adminPassword: "secret-admin",
   adminSessionSecret: "test-secret",
@@ -29,66 +30,127 @@ const env: Env = {
   awsSecretAccessKey: "test",
 };
 
-describe("admin auth", () => {
-  test("wrong password -> 401 without cookie", async () => {
-    const app = buildApp({ pool, env });
-    const res = await app.request("/api/admin/login", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ password: "wrong" }),
-    });
-    expect(res.status).toBe(401);
-    const body = (await res.json()) as { error: string };
-    expect(body.error).toBe("WRONG_PASSWORD");
-    expect(res.headers.get("set-cookie")).toBeNull();
-  });
+// Forging cookie admin valid tanpa round-trip login
+const validAdminCookie = `${ADMIN_COOKIE}=${adminToken(env.adminSessionSecret)}`;
 
-  test("correct password -> 200 with HttpOnly SameSite cookie", async () => {
+describe("POST /api/admin/login", () => {
+  test("password benar -> 200 { ok: true } + cookie HttpOnly SameSite=Lax 8 jam", async () => {
     const app = buildApp({ pool, env });
     const res = await app.request("/api/admin/login", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ password: "secret-admin" }),
     });
+
     expect(res.status).toBe(200);
-    const cookie = res.headers.get("set-cookie") ?? "";
-    expect(cookie).toContain(`${ADMIN_COOKIE}=` + adminToken(env.adminSessionSecret));
-    expect(cookie.toLowerCase()).toContain("httponly");
-    expect(cookie).toContain("SameSite=Lax");
+    expect(await res.json()).toEqual({ ok: true });
+
+    const setCookie = res.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain(validAdminCookie);
+    expect(setCookie.toLowerCase()).toContain("httponly");
+    expect(setCookie).toContain("SameSite=Lax");
+    expect(setCookie).toContain("Path=/");
+    expect(setCookie).toContain("Max-Age=28800");
   });
 
-  test("protected endpoint 401 without cookie", async () => {
+  test("password salah -> 401 WRONG_PASSWORD tanpa set-cookie", async () => {
+    const app = buildApp({ pool, env });
+    const res = await app.request("/api/admin/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ password: "wrong-password" }),
+    });
+
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "WRONG_PASSWORD" });
+    expect(res.headers.get("set-cookie")).toBeNull();
+  });
+
+  test("body kosong / JSON tidak valid / password bukan string -> 401 WRONG_PASSWORD", async () => {
+    const app = buildApp({ pool, env });
+
+    const invalidRequests = [
+      app.request("/api/admin/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{invalid-json",
+      }),
+      app.request("/api/admin/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      app.request("/api/admin/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: 12345 }),
+      }),
+    ];
+
+    for (const req of invalidRequests) {
+      const res = await req;
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ error: "WRONG_PASSWORD" });
+      expect(res.headers.get("set-cookie")).toBeNull();
+    }
+  });
+});
+
+describe("GET /api/admin/me", () => {
+  test("tanpa cookie -> 401 UNAUTHORIZED", async () => {
     const app = buildApp({ pool, env });
     const res = await app.request("/api/admin/me");
+
     expect(res.status).toBe(401);
-    const body = (await res.json()) as { error: string };
-    expect(body.error).toBe("UNAUTHORIZED");
+    expect(await res.json()).toEqual({ error: "UNAUTHORIZED" });
   });
 
-  test("protected endpoint 200 with valid cookie", async () => {
+  test("dengan cookie admin valid -> 200 { role: 'admin' }", async () => {
     const app = buildApp({ pool, env });
     const res = await app.request("/api/admin/me", {
-      headers: { cookie: `${ADMIN_COOKIE}=${adminToken(env.adminSessionSecret)}` },
+      headers: { cookie: validAdminCookie },
     });
+
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { role: string };
-    expect(body.role).toBe("admin");
+    expect(await res.json()).toEqual({ role: "admin" });
   });
 
-  test("token from different secret -> 401", async () => {
+  test("token ditandatangani dengan secret berbeda -> 401 UNAUTHORIZED", async () => {
+    const app = buildApp({ pool, env });
+    const forgedWrongSecret = `${ADMIN_COOKIE}=${adminToken("other-secret")}`;
+    const res = await app.request("/api/admin/me", {
+      headers: { cookie: forgedWrongSecret },
+    });
+
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "UNAUTHORIZED" });
+  });
+
+  test("cookie kosong atau nilai sembarang -> 401 UNAUTHORIZED", async () => {
     const app = buildApp({ pool, env });
     const res = await app.request("/api/admin/me", {
-      headers: { cookie: `${ADMIN_COOKIE}=${adminToken("other-secret")}` },
+      headers: { cookie: `${ADMIN_COOKIE}=token-asal` },
     });
-    expect(res.status).toBe(401);
-  });
 
-  test("logout clears the cookie", async () => {
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "UNAUTHORIZED" });
+  });
+});
+
+describe("POST /api/admin/logout", () => {
+  test("menghapus cookie admin -> 200 { ok: true } dengan Max-Age=0", async () => {
     const app = buildApp({ pool, env });
-    const res = await app.request("/api/admin/logout", { method: "POST" });
+    const res = await app.request("/api/admin/logout", {
+      method: "POST",
+      headers: { cookie: validAdminCookie },
+    });
+
     expect(res.status).toBe(200);
-    const cookie = res.headers.get("set-cookie") ?? "";
-    expect(cookie).toContain(`${ADMIN_COOKIE}=;`);
-    expect(cookie.toLowerCase()).toContain("max-age=0");
+    expect(await res.json()).toEqual({ ok: true });
+
+    const setCookie = res.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain(`${ADMIN_COOKIE}=;`);
+    expect(setCookie).toContain("Path=/");
+    expect(setCookie.toLowerCase()).toContain("max-age=0");
   });
 });
