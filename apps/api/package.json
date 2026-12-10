@@ -7,9 +7,8 @@
     "build": "bun build src/index.ts --outdir dist --target bun",
     "start": "bun run src/index.ts",
     "test": "bun test tests",
-    "db:migrate": "DATABASE_URL=${DATABASE_URL:-mysql://root:root@localhost:3306/maranatha} bun run src/db/migrate.ts",
-    "db:seed": "DATABASE_URL=${DATABASE_URL:-mysql://root:root@localhost:3306/maranatha} bun run src/seed.ts"
-  },
+    "db:migrate": "bun --env-file=../../.env run src/db/migrate.ts",
+    "db:seed": "bun --env-file=../../.env run src/seed.ts"  },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1183.0",
     "@aws-sdk/s3-presigned-post": "^3.1183.0",
