@@ -10,8 +10,11 @@ import { createOrderSchema } from "shared";
 
 type OrderItem = { productName: string; unitPrice: number; qty: number; lineTotal: number };
 
-export function orderRoutes(deps: AppDeps): Hono {
+export type OrderDeps = AppDeps & { generateCode?: () => string };
+
+export function orderRoutes(deps: OrderDeps): Hono {
   const db = drizzle(deps.pool, { schema, mode: "default" });
+  const nextOrderCode = deps.generateCode ?? generateOrderCode;
 
   const routes = new Hono();
 
@@ -65,7 +68,7 @@ export function orderRoutes(deps: AppDeps): Hono {
         const [result] = await db
           .insert(schema.orders)
           .values({
-            code: generateOrderCode(),
+            code: nextOrderCode(),
             memberId: memberId ?? null,
             customerName: input.customerName,
             customerEmail: input.customerEmail,
@@ -92,8 +95,12 @@ export function orderRoutes(deps: AppDeps): Hono {
           .limit(1);
         return c.json({ code: row?.code }, 201);
       } catch (e) {
-        const msg = String(e);
-        if (msg.includes("ER_DUP_ENTRY") && attempt < 2) continue; // kode tabrakan, coba lagi
+        const cause = (e as { cause?: { code?: string } })?.cause;
+        const isDup =
+          cause?.code === "ER_DUP_ENTRY" ||
+          String(e).includes("ER_DUP_ENTRY") ||
+          String(cause ?? "").includes("ER_DUP_ENTRY");
+        if (isDup && attempt < 2) continue; // kode tabrakan, coba lagi
         throw e;
       }
     }

@@ -14,6 +14,7 @@ type CountRow = { c: number };
 
 describe("db schema + seed", () => {
   test("products seeded with 8 active rows, unsplash images, positive price", async () => {
+    await resetToSeed(); // pastikan bersih dari sisa produk test file lain
     const [rows] = await pool.query<{
       name: string;
       price: number;

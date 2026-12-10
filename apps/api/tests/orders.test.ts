@@ -3,6 +3,7 @@ import type { Pool } from "mysql2/promise";
 import { createPool } from "mysql2/promise";
 import { setupTestDb, getTestPool, teardownTestDb, resetToSeed } from "./setup";
 import { buildApp } from "../src/app";
+import { adminToken, ADMIN_COOKIE } from "../src/lib/auth";
 import { memberToken, MEMBER_COOKIE } from "../src/lib/member-session";
 import type { Env } from "../src/env";
 
@@ -196,5 +197,150 @@ describe("POST /api/orders", () => {
     const app = buildApp({ pool, env });
     const res = await app.request("/api/orders/ORD-UNKNOWNX");
     expect(res.status).toBe(404);
+  });
+
+  test("guest order -> member_id tersimpan null", async () => {
+    const app = buildApp({ pool, env });
+    const products = await getProducts();
+    const res = await app.request("/api/orders", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ...validCustomer,
+        items: [{ productId: products[0]!.id, qty: 1 }],
+      }),
+    });
+    expect(res.status).toBe(201);
+    const { code } = (await res.json()) as { code: string };
+    const [rows] = await pool.query<{ member_id: number | null }[]>(
+      "SELECT member_id FROM orders WHERE code = ?",
+      [code]
+    );
+    expect(rows[0]!.member_id).toBeNull();
+  });
+
+  test("order code collision (ER_DUP_ENTRY) -> retry dengan kode baru", async () => {
+    const collidingCode = `ORD-DUP${crypto.randomUUID().replaceAll("-", "").slice(0, 5).toUpperCase()}`;
+    const fallbackCode = `ORD-OK${crypto.randomUUID().replaceAll("-", "").slice(0, 6).toUpperCase()}`;
+
+    // insert manual kode duplikat untuk memicu ER_DUP_ENTRY pada percobaan pertama
+    await pool.query(
+      "INSERT INTO orders (code, customer_name, customer_email, customer_phone, shipping_address, subtotal, shipping_fee, total, status) VALUES (?, 'Existing', 'ex@x.co', '08123456', 'Jl Existing No 1', 1000, 15000, 16000, 'pending')",
+      [collidingCode]
+    );
+
+    const sequence = [collidingCode, fallbackCode];
+    let calls = 0;
+    const app = buildApp({
+      pool,
+      env,
+      generateCode: () => {
+        const next = sequence[calls] ?? fallbackCode;
+        calls++;
+        return next;
+      },
+    });
+
+    const products = await getProducts();
+    const res = await app.request("/api/orders", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ...validCustomer,
+        items: [{ productId: products[0]!.id, qty: 1 }],
+      }),
+    });
+    expect(res.status).toBe(201);
+    expect(calls).toBe(2);
+    const body = (await res.json()) as { code: string };
+    expect(body.code).toBe(fallbackCode);
+
+    await pool.query("DELETE FROM orders WHERE code = ?", [collidingCode]);
+  });
+
+  test("edge: qty 99 diterima, qty 100 dan productId <= 0 -> 400 VALIDATION", async () => {
+    const app = buildApp({ pool, env });
+    const products = await getProducts();
+    const p = products[0]!;
+    const originalStock = p.stock;
+
+    // naikkan stok sementara agar qty 99 lolos pengecekan stok
+    await pool.query("UPDATE products SET stock = 120 WHERE id = ?", [p.id]);
+    try {
+      const ok99 = await app.request("/api/orders", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...validCustomer,
+          items: [{ productId: p.id, qty: 99 }],
+        }),
+      });
+      expect(ok99.status).toBe(201);
+
+      const invalidPayloads = [
+        { items: [{ productId: p.id, qty: 100 }] },
+        { items: [{ productId: 0, qty: 1 }] },
+        { items: [{ productId: -5, qty: 1 }] },
+      ];
+      for (const override of invalidPayloads) {
+        const res = await app.request("/api/orders", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ...validCustomer, ...override }),
+        });
+        expect(res.status).toBe(400);
+        expect(await res.json()).toEqual({ error: "VALIDATION" });
+      }
+    } finally {
+      await pool.query("UPDATE products SET stock = ? WHERE id = ?", [originalStock, p.id]);
+    }
+  });
+
+  test("createdAt dan paidAt berformat ISO string di response publik", async () => {
+    const isoRegex = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+    const app = buildApp({ pool, env });
+    const products = await getProducts();
+
+    const createRes = await app.request("/api/orders", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ...validCustomer,
+        items: [{ productId: products[0]!.id, qty: 1 }],
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const { code } = (await createRes.json()) as { code: string };
+
+    // sebelum approve: createdAt ISO string, paidAt null
+    const before = (await (await app.request(`/api/orders/${code}`)).json()) as {
+      createdAt: string;
+      paidAt: string | null;
+    };
+    expect(before.createdAt).toMatch(isoRegex);
+    expect(Number.isNaN(Date.parse(before.createdAt))).toBe(false);
+    expect(before.paidAt).toBeNull();
+
+    // approve order via admin endpoint
+    const [[row]] = await pool.query<[{ id: number }[]]>(
+      "SELECT id FROM orders WHERE code = ?",
+      [code]
+    );
+    const adminCookie = `${ADMIN_COOKIE}=${adminToken(env.adminSessionSecret)}`;
+    const approveRes = await app.request(`/api/admin/orders/${row!.id}/approve`, {
+      method: "POST",
+      headers: { cookie: adminCookie },
+    });
+    expect(approveRes.status).toBe(200);
+
+    // setelah approve: createdAt dan paidAt keduanya ISO string
+    const after = (await (await app.request(`/api/orders/${code}`)).json()) as {
+      createdAt: string;
+      paidAt: string | null;
+    };
+    expect(after.createdAt).toMatch(isoRegex);
+    expect(after.paidAt).not.toBeNull();
+    expect(after.paidAt!).toMatch(isoRegex);
+    expect(Number.isNaN(Date.parse(after.paidAt!))).toBe(false);
   });
 });

@@ -203,4 +203,40 @@ describe("GET /api/admin/orders", () => {
       expect(typeof o.customerPhone).toBe("string");
     }
   });
+
+  test("list & detail admin mengembalikan createdAt dan paidAt dalam format ISO string", async () => {
+    const isoRegex = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+    const app = buildApp({ pool, env });
+    const [products] = await pool.query<ProductRow[]>("SELECT id, stock FROM products LIMIT 1");
+    const orderId = await insertOrder(products[0]!.id, 1, "Kaos ISO", 85000);
+
+    // pending: createdAt ISO, paidAt null
+    const detailPending = (await (
+      await app.request(`/api/admin/orders/${orderId}`, { headers: { cookie } })
+    ).json()) as { createdAt: string; paidAt: string | null };
+    expect(detailPending.createdAt).toMatch(isoRegex);
+    expect(detailPending.paidAt).toBeNull();
+
+    // approve -> paidAt menjadi ISO string di detail & list
+    const approveRes = await app.request(`/api/admin/orders/${orderId}/approve`, {
+      method: "POST",
+      headers: { cookie },
+    });
+    expect(approveRes.status).toBe(200);
+
+    const detailPaid = (await (
+      await app.request(`/api/admin/orders/${orderId}`, { headers: { cookie } })
+    ).json()) as { createdAt: string; paidAt: string | null };
+    expect(detailPaid.createdAt).toMatch(isoRegex);
+    expect(detailPaid.paidAt).not.toBeNull();
+    expect(detailPaid.paidAt!).toMatch(isoRegex);
+
+    const listPaid = (await (
+      await app.request("/api/admin/orders?status=paid", { headers: { cookie } })
+    ).json()) as { items: { id: number; createdAt: string; paidAt: string | null }[] };
+    const found = listPaid.items.find((o) => o.id === orderId);
+    expect(found).toBeDefined();
+    expect(found!.createdAt).toMatch(isoRegex);
+    expect(found!.paidAt!).toMatch(isoRegex);
+  });
 });
