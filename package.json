@@ -7,6 +7,7 @@
     "build": "bun run --filter '*' build",
     "test": "bun test apps/api/tests",
     "test:e2e": "bun run --filter web test:e2e",
+    "typecheck": "bun run --filter api typecheck",
     "db:migrate": "bun run --filter api db:migrate",
     "db:seed": "bun run --filter api db:seed"
   },

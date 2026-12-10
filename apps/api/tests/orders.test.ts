@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
-import type { Pool } from "mysql2/promise";
+import type { Pool, RowDataPacket } from "mysql2/promise";
 import { createPool } from "mysql2/promise";
 import { setupTestDb, getTestPool, teardownTestDb, resetToSeed } from "./setup";
 import { buildApp } from "../src/app";
@@ -32,7 +32,7 @@ const env: Env = {
   awsSecretAccessKey: "test",
 };
 
-type ProductRow = { id: number; name: string; price: number; stock: number; is_active: number };
+type ProductRow = RowDataPacket & { id: number; name: string; price: number; stock: number; is_active: number };
 
 async function getProducts(): Promise<ProductRow[]> {
   const [rows] = await pool.query<ProductRow[]>(
@@ -119,7 +119,7 @@ describe("POST /api/orders", () => {
       }),
     });
     expect(res.status).toBe(201);
-    const [rows] = await pool.query<{ member_id: number | null }[]>(
+    const [rows] = await pool.query<(RowDataPacket & { member_id: number | null })[]>(
       "SELECT member_id FROM orders ORDER BY id DESC LIMIT 1"
     );
     expect(rows[0]!.member_id).toBe(demoId);
@@ -212,7 +212,7 @@ describe("POST /api/orders", () => {
     });
     expect(res.status).toBe(201);
     const { code } = (await res.json()) as { code: string };
-    const [rows] = await pool.query<{ member_id: number | null }[]>(
+    const [rows] = await pool.query<(RowDataPacket & { member_id: number | null })[]>(
       "SELECT member_id FROM orders WHERE code = ?",
       [code]
     );
@@ -322,7 +322,7 @@ describe("POST /api/orders", () => {
     expect(before.paidAt).toBeNull();
 
     // approve order via admin endpoint
-    const [[row]] = await pool.query<[{ id: number }[]]>(
+    const [[row]] = await pool.query<(RowDataPacket & { id: number })[]>(
       "SELECT id FROM orders WHERE code = ?",
       [code]
     );
